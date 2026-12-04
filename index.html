@@ -547,15 +547,15 @@ async function readApiReply(response) {
   let data;
   try {
     data = JSON.parse(rawJson);
-  } catch {
-    throw new Error(response.ok ? 'API trả về dữ liệu ngoài định dạng JSON. Kiểm tra Base URL.' : 'HTTP ' + response.status);
-  }
+  } catch {}
   if (!response.ok || data?.error) {
     const detail = data?.error?.message || (typeof data?.error === 'string' && data.error) || data?.message;
     const error = new Error('HTTP ' + response.status + (typeof detail === 'string' ? ' · ' + detail : ''));
+    error.status = response.status;
     error.retryable = [429, 529].includes(response.status);
     throw error;
   }
+  if (!data) throw new Error('API trả về dữ liệu ngoài định dạng JSON. Kiểm tra Base URL.');
   return {data, rawJson};
 }
 
@@ -595,16 +595,20 @@ async function loadModels({root, key}) {
   }
 }
 
-async function callAPI(settings, b64, mime) {
-  const image = {type: 'image', source: {type: 'base64', media_type: mime, data: b64}};
+async function requestOcr(settings, route, b64, mime) {
+  const isOpenAI = route === 'chat/completions';
+  const image = isOpenAI
+    ? {type: 'image_url', image_url: {url: 'data:' + mime + ';base64,' + b64}}
+    : {type: 'image', source: {type: 'base64', media_type: mime, data: b64}};
+  const headers = isOpenAI ? {Authorization: 'Bearer ' + settings.key} : anthropicHeaders(settings.key);
   const body = {
     model: settings.model,
     max_tokens: 4096,
     messages: [{role: 'user', content: [image, {type: 'text', text: OCR_PROMPT}]}],
   };
-  const response = await apiFetch(apiUrl(settings.root, 'messages'), {
+  const response = await apiFetch(apiUrl(settings.root, route), {
     method: 'POST',
-    headers: {...anthropicHeaders(settings.key), 'Content-Type': 'application/json'},
+    headers: {...headers, 'Content-Type': 'application/json'},
     body: JSON.stringify(body),
   });
   const {data, rawJson} = await readApiReply(response);
@@ -617,6 +621,25 @@ async function callAPI(settings, b64, mime) {
     throw new Error('Kết quả OCR vượt giới hạn đầu ra. Hãy chia ảnh hoặc trang thành phần nhỏ hơn.');
   }
   return {text, rawJson};
+}
+
+async function callAPI(settings, b64, mime) {
+  const route = settings.ocrRoute || 'messages';
+  try {
+    return await requestOcr(settings, route, b64, mime);
+  } catch (error) {
+    if (settings.root.hostname === 'api.anthropic.com' || ![401, 404, 405].includes(error.status)) throw error;
+    const alternate = route === 'messages' ? 'chat/completions' : 'messages';
+    try {
+      const result = await requestOcr(settings, alternate, b64, mime);
+      settings.ocrRoute = alternate;
+      return result;
+    } catch (alternateError) {
+      alternateError.message = '/v1/' + alternate + ' · ' + alternateError.message
+        + ' (lượt đầu: /v1/' + route + ' · ' + error.message + ')';
+      throw alternateError;
+    }
+  }
 }
 
 // ── PDF PAGE → BASE64 JPEG ────────────────────────────────────────────────────
@@ -967,6 +990,7 @@ $('cvtBtn').onclick = async () => {
     root: getApiRoot(),
     key: $('apiKey').value.trim(),
     model: $('modelSel').value,
+    ocrRoute: /\/chat\/completions\/?$/.test(getBaseUrl()) ? 'chat/completions' : 'messages',
   };
   const mode = currentMode;
   const file = pdfFile;
